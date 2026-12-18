@@ -81,8 +81,8 @@ def test_promote_makes_the_staged_snapshot_the_stored_one():
 
 
 def test_discard_leaves_the_device_with_nothing():
-    # The failed-build path. compile-clean.sh has already removed the program's
-    # .so by this point, so "no program, no stored project" is the honest state.
+    # The failed-build path: the upload already cleared the stored project, so
+    # the device advertises none.
     project_snapshot.stage(b"payload", _metadata())
     project_snapshot.discard_staged()
     assert project_snapshot.promote() is False
@@ -225,7 +225,7 @@ def test_retrieval_is_refused_to_non_admins(client, admin_token):
     # The stored project is not encrypted on the device, so this role check is
     # the entire access control. It is not a second layer behind one.
     _store()
-    create_user(client, "operator", "operator-pass", token=admin_token, role="user")
+    create_user(client, "operator", "operator-pass", token=admin_token, role="engineer")
     operator = token_for(client, "operator", "operator-pass")
     assert client.get("/api/project-snapshot", headers=auth(operator)).status_code == 403
 
@@ -364,14 +364,29 @@ def test_an_archive_at_the_limit_is_still_accepted(client, admin_token):
     assert len(project_snapshot.read_blob()) == project_snapshot.MAX_SNAPSHOT_BYTES
 
 
-def test_the_whole_request_is_bounded_at_the_http_layer(client):
-    # A backstop under the per-part checks: those run only after Werkzeug has
-    # parsed and spooled the body, so the body itself is capped first.
-    from webserver import app as app_module
+def test_the_whole_request_is_bounded_at_the_http_layer(client, admin_token, monkeypatch):
+    import io
 
-    limit = app_module.app.config["MAX_CONTENT_LENGTH"]
-    assert limit is not None
-    assert limit > project_snapshot.MAX_SNAPSHOT_BYTES
+    from flask import request
+
+    from webserver import restapi
+
+    def _reader(command, data):
+        _ = request.files
+        return {"ok": True}
+
+    monkeypatch.setattr(restapi, "_handler_callback_post", _reader)
+    monkeypatch.setattr(restapi, "UPLOAD_MAX_CONTENT_LENGTH", 256 * 1024)
+
+    payload = {"file": (io.BytesIO(b"z" * (256 * 1024 + 1)), "program.zip")}
+    resp = client.post(
+        "/api/upload-file",
+        data=payload,
+        headers={"Authorization": f"Bearer {admin_token}"},
+        content_type="multipart/form-data",
+    )
+
+    assert resp.status_code == 413
 
 
 # --- an interrupted promote is diagnosable -------------------------------

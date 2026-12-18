@@ -38,8 +38,9 @@ Before extraction, the ZIP file undergoes security checks:
 **Checks Performed:**
 - Valid ZIP file format
 - No path traversal attempts (`..`, absolute paths, `:`)
-- File size limits (10 MB per file, 50 MB total)
+- File size limits (128 MB per file, 512 MB total)
 - Compression ratio check (ZIP bomb detection, max ratio 1000:1)
+- Compression method: stored or deflate only (bzip2 and LZMA entries are refused)
 - Extension whitelist (blocks .exe, .dll, .sh, .bat, .js, .vbs, .scr)
 
 **Implementation:** `webserver/plcapp_management.py:analyze_zip()`
@@ -102,6 +103,11 @@ The compilation process runs in a background thread:
 2. Removes old library files: `build/libplc_*.so`
 3. Renames `build/new_libplc.so` to `build/libplc_<timestamp>.so`
 4. Removes object files: `build/*.o`
+5. Flushes the new library to disk, so a power cut after the step boots the new program:
+   - On Linux (BusyBox included), it flushes the new library and the build directory with
+     `sync -- "$BUILD_DIR/$UNIQUE_LIBPLC" "$BUILD_DIR"`; other filesystems are not flushed
+   - On MSYS2 and Cygwin (Windows), it runs a plain `sync`, which flushes every filesystem, because a
+     `sync` on a file operand fails there
 
 **Timestamp Format:** Unix epoch seconds (e.g., `libplc_1700000000.so`)
 

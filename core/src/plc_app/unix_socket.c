@@ -8,12 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../drivers/plugin_driver.h"
+#include "command_line.h"
 #include "debug_handler.h"
 #include "plc_retain.h"
 #include "plc_state_manager.h"
@@ -26,6 +27,15 @@
 extern volatile sig_atomic_t keep_running;
 
 static plugin_driver_t *g_plugin_driver = NULL;
+
+/* Reply on the command socket, whole; a client gone meanwhile yields EPIPE, not SIGPIPE. */
+static void send_reply(int client_fd, const char *reply, size_t len)
+{
+    if (send_command_reply(client_fd, reply, len) != 0)
+    {
+        log_error("Error writing on unix socket: %s", strerror(errno));
+    }
+}
 
 /* How long run_transition waits for the landing before reconciling with
  * the mode switch, and how often it polls. Bound comes from
@@ -40,8 +50,9 @@ void unix_socket_set_plugin_driver(void *driver)
 }
 
 // Body of a claimed transition: perform it, wait for it to land, then
-// reconcile with the mode switch. Normally on the detached worker;
-// called directly when that worker cannot be spawned.
+// reconcile with the mode switch gate, never while it reads UNKNOWN.
+// Normally on the detached worker; called directly when that worker
+// cannot be spawned.
 static bool run_transition(PLCState target)
 {
     bool result = plc_set_state(target);
@@ -58,17 +69,18 @@ static bool run_transition(PLCState target)
     for (int waited_ms = 0; plc_state_is_transitioning() && waited_ms < LANDING_WAIT_MS;
          waited_ms += LANDING_POLL_MS)
     {
-        struct timespec poll = { .tv_sec = 0, .tv_nsec = LANDING_POLL_MS * 1000000L };
+        struct timespec poll = {.tv_sec = 0, .tv_nsec = LANDING_POLL_MS * 1000000L};
         nanosleep(&poll, NULL);
     }
 
     // Reconcile with the mode switch: compare its final resting
     // position against the state landed on. Gated on movement so a
     // request dropped during a transition is not lost. Cannot ping-pong.
-    if (plc_switch_take_movement())
+    const plc_switch_gate_t gate = plc_switch_gate();
+    if (plc_switch_take_movement() && gate != PLC_SWITCH_GATE_UNKNOWN)
     {
         const PLCState landed = plc_get_state();
-        const PLCState wanted = plc_switch_allows_run() ? PLC_STATE_RUNNING : PLC_STATE_STOPPED;
+        const PLCState wanted = gate == PLC_SWITCH_GATE_RUN ? PLC_STATE_RUNNING : PLC_STATE_STOPPED;
 
         // Only reconcile from a clean landing. ERROR and EMPTY are not states to
         // "correct" — restarting a faulted or programless PLC because a switch
@@ -191,28 +203,6 @@ bool plc_complete_claimed_transition_async(PLCState target)
     return spawn_transition_worker(target);
 }
 
-// helper: read one line terminated by '\n' from a socket
-static ssize_t read_line(int fd, char *buffer, size_t max_length)
-{
-    size_t total_read = 0;
-    char ch;
-    while (total_read < max_length - 1)
-    {
-        ssize_t bytes_read = read(fd, &ch, 1);
-        if (bytes_read <= 0)
-        {
-            return bytes_read; // error or connection closed
-        }
-        if (ch == '\n')
-        {
-            break; // end of line
-        }
-        buffer[total_read++] = ch;
-    }
-    buffer[total_read] = '\0'; // null-terminate the string
-    return total_read;
-}
-
 static void format_status_response(char *response, size_t response_size)
 {
     PLCState current_state = plc_get_state();
@@ -238,14 +228,60 @@ static void format_status_response(char *response, size_t response_size)
         strncpy(response, "STATUS:UNKNOWN\n", response_size);
 }
 
+// SWITCH reply from the switch gate: UNKNOWN while a switch owner has not
+// reported since its last init. Devices with no switch owner answer RUN.
 static void format_switch_response(char *response, size_t response_size)
 {
-    // Report the mode-switch position a VPP plugin last stored. Devices with no
-    // switch-aware plugin always answer RUN.
-    if (plc_get_switch_position() == PLC_SWITCH_RUN)
+    switch (plc_switch_gate())
+    {
+    case PLC_SWITCH_GATE_RUN:
         strncpy(response, "SWITCH:RUN\n", response_size);
-    else
+        break;
+    case PLC_SWITCH_GATE_STOP:
         strncpy(response, "SWITCH:STOP\n", response_size);
+        break;
+    case PLC_SWITCH_GATE_UNKNOWN:
+        strncpy(response, "SWITCH:UNKNOWN\n", response_size);
+        break;
+    }
+}
+
+// START while a switch owner is registered: begin the start, then reply once its
+// switch gate decided, after the plugin re-init. RUN does not mean the cycle
+// thread is running yet.
+static void start_awaiting_switch_gate(char *response, size_t response_size)
+{
+    const uint64_t ticket = plc_start_outcome_arm();
+    if (!plc_begin_transition(PLC_STATE_RUNNING))
+    {
+        strncpy(response, "START:ERROR\n", response_size);
+        return;
+    }
+
+    plc_start_outcome_t outcome = PLC_START_OUTCOME_ERROR;
+    if (!plc_start_outcome_await(ticket, PLC_START_OUTCOME_WAIT_MS, &outcome) &&
+        plc_start_outcome_cancel(ticket, &outcome))
+    {
+        log_error("START: the start did not land within %d ms; cancelled",
+                  PLC_START_OUTCOME_WAIT_MS);
+        outcome = PLC_START_OUTCOME_ERROR;
+    }
+
+    switch (outcome)
+    {
+    case PLC_START_OUTCOME_RUN:
+        strncpy(response, "START:OK\n", response_size);
+        break;
+    case PLC_START_OUTCOME_SWITCH_STOP:
+        strncpy(response, "START:ERROR_SWITCH_STOP\n", response_size);
+        break;
+    case PLC_START_OUTCOME_SWITCH_UNKNOWN:
+        strncpy(response, "START:ERROR_SWITCH_UNKNOWN\n", response_size);
+        break;
+    case PLC_START_OUTCOME_ERROR:
+        strncpy(response, "START:ERROR\n", response_size);
+        break;
+    }
 }
 
 // The first fault since the last start, as FAULT:<json> (plc_fault_json).
@@ -334,26 +370,31 @@ void handle_unix_socket_commands(const char *command, char *response, size_t res
     }
     else if (strcmp(command, "START") == 0)
     {
-        PLCState current_state = plc_get_state();
+        PLCState current_state       = plc_get_state();
+        const plc_switch_gate_t gate = plc_switch_gate();
         // Hardware is authoritative: refuse rather than queue, so the editor
         // can tell the user to flip the switch instead of leaving a start
         // pending. Checked before the transition is ever begun.
-        if (!plc_switch_allows_run())
+        if (gate == PLC_SWITCH_GATE_STOP)
         {
             strncpy(response, "START:ERROR_SWITCH_STOP\n", response_size);
             log_warn("Received START command but the mode switch is in STOP");
         }
-        else if (current_state != PLC_STATE_RUNNING)
+        else if (current_state == PLC_STATE_RUNNING)
+        {
+            strncpy(response, "START:ERROR_ALREADY_RUNNING\n", response_size);
+            log_error("Received START command but PLC is already RUNNING");
+        }
+        else if (gate == PLC_SWITCH_GATE_UNKNOWN || plc_switch_has_owner())
+        {
+            start_awaiting_switch_gate(response, response_size);
+        }
+        else
         {
             if (plc_begin_transition(PLC_STATE_RUNNING))
                 strncpy(response, "START:OK\n", response_size);
             else
                 strncpy(response, "START:ERROR\n", response_size);
-        }
-        else
-        {
-            strncpy(response, "START:ERROR_ALREADY_RUNNING\n", response_size);
-            log_error("Received START command but PLC is already RUNNING");
         }
     }
     else if (strcmp(command, "COLD_START") == 0)
@@ -431,7 +472,7 @@ void handle_unix_socket_commands(const char *command, char *response, size_t res
         // NOTE: This handler is BLOCKING -- plugin commands like EtherCAT scan
         // may take several seconds. The unix socket thread is single-client,
         // so the caller must wait for the response.
-        const char *rest = &command[11];
+        const char *rest  = &command[11];
         const char *colon = strchr(rest, ':');
         if (!colon || !g_plugin_driver)
         {
@@ -441,7 +482,7 @@ void handle_unix_socket_commands(const char *command, char *response, size_t res
         else
         {
             // Extract plugin name
-            size_t name_len = colon - rest;
+            size_t name_len      = colon - rest;
             char plugin_name[64] = {0};
             if (name_len >= sizeof(plugin_name))
                 name_len = sizeof(plugin_name) - 1;
@@ -519,19 +560,23 @@ void *unix_socket_thread(void *arg)
 
         while (keep_running)
         {
-            ssize_t bytes_read = read_line(client_fd, command_buffer, COMMAND_BUFFER_SIZE);
-            if (bytes_read > 0)
+            ssize_t bytes_read = read_command_line(client_fd, command_buffer, COMMAND_BUFFER_SIZE);
+            if (bytes_read == COMMAND_LINE_TOO_LONG)
+            {
+                log_error("Unix socket command longer than %d bytes discarded",
+                          COMMAND_BUFFER_SIZE - 1);
+                const char reply[] = UNIX_SOCKET_TOO_LONG_REPLY;
+                send_reply(client_fd, reply, sizeof(reply) - 1);
+            }
+            else if (bytes_read > 0)
             {
                 // Handle the command
                 char response[MAX_RESPONSE_SIZE] = {0};
                 handle_unix_socket_commands(command_buffer, response, MAX_RESPONSE_SIZE);
-                if (strlen(response) > 0)
+                size_t response_len = strlen(response);
+                if (response_len > 0)
                 {
-                    ssize_t bytes_written = write(client_fd, response, strlen(response));
-                    if (bytes_written <= 0)
-                    {
-                        log_error("Error writing on unix socket: %s", strerror(errno));
-                    }
+                    send_reply(client_fd, response, response_len);
                 }
             }
             else if (bytes_read == 0)

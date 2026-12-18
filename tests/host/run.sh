@@ -6,6 +6,7 @@
 # runtime code Ceedling cannot reach (uses std::thread/mutex) and that
 # needs no plc_main. Add a test by appending it to TESTS below; a
 # test_*.c is built as C together with its (C) sources.
+# The HMI plugin's socket and build tests need the editor's hmi_access.h: tests/host/hmi/run.sh.
 
 set -euo pipefail
 
@@ -26,7 +27,7 @@ trap 'rm -rf "$OUT"' EXIT
 TESTS=(
   "tests/host/test_plc_retain_file_store.cpp:core/src/plc_app/plc_retain_file_store.cpp"
   "tests/host/test_plc_retain.cpp:core/src/plc_app/plc_retain.cpp:core/src/plc_app/plc_retain_file_store.cpp"
-  "tests/host/test_unix_socket_retain.c:core/src/plc_app/unix_socket.c"
+  "tests/host/test_unix_socket_retain.c:core/src/plc_app/unix_socket.c:core/src/plc_app/command_line.c"
   "tests/host/test_rt_mutex.cpp:"
   "tests/host/test_task_policy.cpp:core/src/plc_app/task_policy.c"
   "tests/host/test_image_outputs.cpp:core/src/plc_app/image_tables.cpp:core/src/plc_app/located_globals.c"
@@ -35,6 +36,10 @@ TESTS=(
   "tests/host/test_debug_text.c:core/src/plc_app/debug_handler.c:core/src/plc_app/debug_read_guard.c"
   "tests/host/test_retain_live_read.cpp:"
   "tests/host/test_debug_read_guard.c:core/src/plc_app/debug_read_guard.c"
+  "tests/host/test_hmi_host_units.cpp:core/src/drivers/plugins/native/hmi/hmi_wire.c:core/src/drivers/plugins/native/hmi/hmi_values.c:core/src/drivers/plugins/native/hmi/hmi_codec.c"
+  "tests/host/test_plugin_seal.cpp:core/src/drivers/vpp_plugin_seal.c"
+  "tests/host/test_plc_switch_gate.cpp:core/src/plc_app/plc_switch.c"
+  "tests/host/test_command_line.cpp:core/src/plc_app/command_line.c"
 )
 
 failures=0

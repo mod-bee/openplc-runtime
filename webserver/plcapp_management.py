@@ -7,12 +7,13 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Final
 
-from webserver import project_snapshot
+from webserver import hmi_upload, project_snapshot
 from webserver.config import VPP_DATA_DIR
 from webserver.image_config import (
     IMAGE_CONF_PATH,
@@ -34,13 +35,21 @@ from webserver.retain_config import (
 )
 from webserver.runtimemanager import RuntimeManager
 from webserver.vpp_license_debug import derive_license_path, is_inside_root
+from webserver.zip_entry import size_label
 
 logger, _ = get_logger("runtime", use_buffer=True)
 
 
-MAX_FILE_SIZE: Final[int] = 25 * 1024 * 1024   # 25 MB per file (a large program's debug map passes 10 MB)
-MAX_TOTAL_SIZE: Final[int] = 100 * 1024 * 1024  # 100 MB total (debug map + debug table source)
-DISALLOWED_EXT = (".exe", ".dll", ".sh", ".bat", ".js", ".vbs", ".scr")
+MAX_FILE_SIZE: Final[int] = 128 * 1024 * 1024  # 128 MB per file
+MAX_TOTAL_SIZE: Final[int] = 512 * 1024 * 1024  # 512 MB uncompressed total
+# Copy size when extracting: a whole-entry read of tens of MB stays in a thread malloc arena.
+EXTRACT_CHUNK_SIZE: Final[int] = 1024 * 1024
+MAX_COMPRESSION_RATIO: Final[int] = 1000
+# Methods the chunked copy bounds; a small bzip2 or LZMA read can expand to hundreds of MB.
+ALLOWED_COMPRESSION: Final[frozenset[int]] = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+_COMPRESSION_NAMES: Final[dict[int, str]] = {zipfile.ZIP_BZIP2: "bzip2", zipfile.ZIP_LZMA: "lzma"}
+# .js, .wasm and .html are allowed only as HMI client files (webserver/hmi_upload.py).
+DISALLOWED_EXT = (".exe", ".dll", ".sh", ".bat", ".js", ".vbs", ".scr", ".wasm", ".html")
 
 
 class BuildStatus(Enum):
@@ -56,6 +65,7 @@ class BuildProcess:
     status: BuildStatus = BuildStatus.IDLE
     logs: list[str] = field(default_factory=list)
     exit_code: int | None = None
+    refusals: list[str] = field(default_factory=list)
 
     def log(self, msg: str):
         # logger.info(msg)
@@ -65,13 +75,62 @@ class BuildProcess:
         self.status = BuildStatus.IDLE
         self.logs.clear()
         self.exit_code = None
+        self.refusals.clear()
 
 
 build_state = BuildProcess()  # global-ish singleton for status
 
 
+def _is_macos_junk(filename: str) -> bool:
+    return filename.startswith("__MACOSX/") or filename.endswith(".DS_Store")
+
+
+def extracted_names(valid_files: list[zipfile.ZipInfo]) -> list[tuple[zipfile.ZipInfo, str]]:
+    """Each file entry with the path safe_extract gives it: separators normalised, macOS
+    metadata and directories skipped, a single common root folder stripped."""
+    roots = set()
+    for info in valid_files:
+        if _is_macos_junk(info.filename):
+            continue
+        parts = info.filename.split("/", 1)
+        if parts and parts[0]:
+            roots.add(parts[0])
+    strip_root = len(roots) == 1
+
+    out = []
+    for info in valid_files:
+        filename = info.filename.replace("\\", "/")
+        if _is_macos_junk(filename) or filename.endswith("/"):
+            continue
+        if strip_root:
+            parts = filename.split("/", 1)
+            filename = parts[1] if len(parts) == 2 else parts[0]
+        out.append((info, filename))
+    return out
+
+
+def _printable(text: str) -> str:
+    """``text`` with each control character escaped, so a ZIP entry name cannot add log lines."""
+    return "".join(
+        ch.encode("unicode_escape").decode("ascii") if unicodedata.category(ch) == "Cc" else ch
+        for ch in text
+    )
+
+
+def _refuse(reason: str) -> None:
+    reason = _printable(reason)
+    logger.warning("%s", reason)
+    build_state.log(f"[ERROR] {reason}\n")
+    build_state.refusals.append(reason)
+
+
 def analyze_zip(zip_path) -> tuple[bool, list]:
-    """Analyze the ZIP file for safety before extraction."""
+    """Analyze the ZIP file for safety before extraction.
+
+    Extensions are judged on the extracted path: ``.js``, ``.wasm`` and ``.html`` only as HMI
+    client files, the rest of ``DISALLOWED_EXT`` nowhere. Each reason for refusing the file is
+    appended to ``build_state.refusals``.
+    """
     build_state.status = BuildStatus.UNZIPPING
 
     if not zipfile.is_zipfile(zip_path):
@@ -87,41 +146,46 @@ def analyze_zip(zip_path) -> tuple[bool, list]:
             filename = info.filename
             uncompressed_size = info.file_size
             compressed_size = info.compress_size
-            ext = os.path.splitext(filename)[1].lower()
 
             # Check for path traversal or absolute paths
             if filename.startswith("/") or ".." in filename or ":" in filename:
-                build_state.log(f"[ERROR] Unsafe path in program file: {filename}\n")
+                _refuse(f"{filename}: path outside the program folder")
+                safe = False
+
+            if info.compress_type not in ALLOWED_COMPRESSION:
+                method = _COMPRESSION_NAMES.get(info.compress_type, f"method {info.compress_type}")
+                _refuse(
+                    f"{filename}: compression method {method} not allowed; use stored or deflate"
+                )
                 safe = False
 
             # Check uncompressed size
             if uncompressed_size > MAX_FILE_SIZE:
-                logger.warning("File too large: %s (%d bytes)", filename, uncompressed_size)
-                build_state.log(
-                    f"[ERROR] {filename} is {uncompressed_size} bytes; "
-                    f"the limit per file is {MAX_FILE_SIZE} bytes.\n")
+                _refuse(
+                    f"{filename} is {size_label(uncompressed_size)}, "
+                    f"over the {size_label(MAX_FILE_SIZE)} limit per file"
+                )
                 safe = False
 
             # Check compression ratio (ZIP bomb detection)
-            if compressed_size > 0 and uncompressed_size / compressed_size > 1000:
-                build_state.log(
-                    f"[ERROR] {filename} compresses more than 1000:1; refused.\n")
-                safe = False
-
-            # Check disallowed extensions
-            if ext in DISALLOWED_EXT:
-                logger.warning("Disallowed extension: %s", filename)
-                build_state.log(f"[ERROR] File type not allowed: {filename}\n")
+            if compressed_size > 0 and uncompressed_size / compressed_size > MAX_COMPRESSION_RATIO:
+                _refuse(f"{filename}: compression ratio over {MAX_COMPRESSION_RATIO}:1")
                 safe = False
 
             total_size += uncompressed_size
             valid_files.append(info)
 
+        for _info, name in extracted_names(valid_files):
+            if not hmi_upload.extension_allowed(name, DISALLOWED_EXT):
+                _refuse(f"{name}: file type not allowed in a program")
+                safe = False
+
         # Check total size
         if total_size > MAX_TOTAL_SIZE:
-            build_state.log(
-                f"[ERROR] The program files total {total_size} bytes; "
-                f"the limit is {MAX_TOTAL_SIZE} bytes.\n")
+            _refuse(
+                f"the program unpacks to {size_label(total_size)}, "
+                f"over the {size_label(MAX_TOTAL_SIZE)} limit"
+            )
             safe = False
 
         if safe:
@@ -140,38 +204,7 @@ def safe_extract(zip_path, dest_dir, valid_files):
     build_state.status = BuildStatus.UNZIPPING
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        # Detect roots (ignoring macOS junk)
-        roots = set()
-        for info in valid_files:
-            if info.filename.startswith("__MACOSX/") or info.filename.endswith(".DS_Store"):
-                continue
-            parts = info.filename.split("/", 1)
-            if parts and parts[0]:
-                roots.add(parts[0])
-        strip_root = len(roots) == 1
-
-        for info in valid_files:
-            filename = info.filename
-
-            # Normalize path separators for cross-platform compatibility (Windows \ to Unix /)
-            filename = filename.replace("\\", "/")
-
-            # Skip macOS junk and directories
-            if (
-                filename.startswith("__MACOSX/")
-                or filename.endswith(".DS_Store")
-                or filename.endswith("/")
-            ):
-                continue
-
-            # Optionally strip single root folder
-            if strip_root:
-                parts = filename.split("/", 1)
-                if len(parts) == 2:
-                    filename = parts[1]
-                else:
-                    filename = parts[0]
-
+        for info, filename in extracted_names(valid_files):
             out_path = os.path.join(dest_dir, filename)
             out_path = os.path.abspath(out_path)
 
@@ -185,7 +218,7 @@ def safe_extract(zip_path, dest_dir, valid_files):
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
             with zf.open(info) as src, open(out_path, "wb") as dst:
-                dst.write(src.read())
+                shutil.copyfileobj(src, dst, EXTRACT_CHUNK_SIZE)
 
             logger.debug("Extracted: %s", out_path)
 
@@ -336,7 +369,9 @@ def ensure_plc_stopped(runtime_manager: RuntimeManager, timeout_s: float) -> tup
     return False, True
 
 
-def validate_vpp_plugins_conf(conf_path: str, runtime_root: str, vpp_build_dir: str) -> tuple[bool, str]:
+def validate_vpp_plugins_conf(
+    conf_path: str, runtime_root: str, vpp_build_dir: str
+) -> tuple[bool, str]:
     """Containment check for an upload-supplied ``vpp_plugins.conf``.
 
     The ``path`` field of this file is what the C plugin loader passes straight
@@ -704,6 +739,16 @@ def apply_image_conf(generated_dir: str = "core/generated") -> None:
     )
 
 
+def _discard_new_program() -> None:
+    """Removes build/new_libplc.so left by a failed build, so no later step swaps it in."""
+    try:
+        os.remove(os.path.join("build", "new_libplc.so"))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        build_state.log(f"[WARNING] Could not remove build/new_libplc.so: {e}\n")
+
+
 def run_compile(runtime_manager: RuntimeManager, cwd: str = "core/generated", clean: bool = False):
     """Run compile script synchronously (wait for completion) and update status/logs.
 
@@ -712,6 +757,8 @@ def run_compile(runtime_manager: RuntimeManager, cwd: str = "core/generated", cl
     before invoking compile.sh. This forces a full recompile from scratch
     even when source content hashes match the cached objects — useful when
     the user suspects a stale or corrupted cache.
+
+    A failed build keeps the running program and the installed HMI: no stop, no swap.
     """
     script_path: str = "./scripts/compile.sh"
 
@@ -802,6 +849,12 @@ def run_compile(runtime_manager: RuntimeManager, cwd: str = "core/generated", cl
 
         # Block until compile finishes.
         compile_ok = wait_step(compile_proc, "Build")
+        if not compile_ok:
+            _discard_new_program()
+            build_state.status = BuildStatus.FAILED
+            build_state.exit_code = 1
+            build_state.log("[WARNING] PLC program has not been updated because the build failed\n")
+            return
 
         # stop_plc() returns on ACK, but the .so teardown continues async.
         # Wait for the runtime to leave TRANSITIONING before cleanup touches

@@ -98,6 +98,27 @@ plc_switch_t plc_get_switch_position(void) { return g_switch_run ? PLC_SWITCH_RU
 bool         plc_switch_allows_run(void) { return g_switch_run; }
 bool         plc_switch_take_movement(void) { return false; }
 void         plc_switch_note_movement(void) {}
+plc_switch_gate_t plc_switch_gate(void)
+{
+    return g_switch_run ? PLC_SWITCH_GATE_RUN : PLC_SWITCH_GATE_STOP;
+}
+bool plc_switch_has_owner(void) { return false; }
+
+/* Reached only with a switch owner, which these cases never register. */
+uint64_t plc_start_outcome_arm(void) { return 0; }
+bool     plc_start_outcome_await(uint64_t ticket, unsigned timeout_ms, plc_start_outcome_t *outcome)
+{
+    (void)ticket;
+    (void)timeout_ms;
+    *outcome = PLC_START_OUTCOME_ERROR;
+    return false;
+}
+bool plc_start_outcome_cancel(uint64_t ticket, plc_start_outcome_t *outcome)
+{
+    (void)ticket;
+    *outcome = PLC_START_OUTCOME_ERROR;
+    return true;
+}
 
 size_t plc_fault_json(char *out, size_t cap)
 {

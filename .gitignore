@@ -24,6 +24,10 @@ __pycache__/
 
 # Temporary files
 *.txt
+# Negated so the SBOM scanner can read them: osv-scanner honours .gitignore.
+!CMakeLists.txt
+!requirements.txt
+!requirements-dev.txt
 *.log
 *.env
 *.pem
@@ -48,3 +52,6 @@ core/src/program.st
 # EtherDOG (EtherCAT master service) source, fetched or copied in by install.sh
 /etherdog/
 /third_party/
+
+# Transient SBOM build output (archived on the security-archive branch)
+/sbom/

@@ -32,7 +32,7 @@ def test_unsafe_path_is_logged(tmp_path):
     pm.build_state.logs.clear()
     ok, _ = pm.analyze_zip(_zip(tmp_path, "../evil.c", "int x;"))
     assert not ok
-    assert any("Unsafe path" in line for line in pm.build_state.logs)
+    assert any("path outside the program folder" in line for line in pm.build_state.logs)
 
 
 def test_a_normal_bundle_logs_no_error(tmp_path):

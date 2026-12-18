@@ -27,14 +27,13 @@ from typing import Callable, Final, Optional
 import flask
 import flask_login
 
-from webserver import project_snapshot
+from webserver import hardware_id, project_snapshot
 from webserver.credentials import CertGen
 from webserver.debug_websocket import init_debug_websocket
 from webserver.discovery.discovery_routes import discovery_bp
+from webserver.discovery.network_discovery import responder as network_discovery_responder
 from webserver.etherdog_manager import EtherDogManager, legacy_ethercat_config_in_use
-from webserver.discovery.network_discovery import (
-    responder as network_discovery_responder,
-)
+from webserver.hmi_proxy import hmi_bp, init_hmi_proxy
 from webserver.logger import get_logger
 from webserver.plcapp_management import (
     MAX_FILE_SIZE,
@@ -49,6 +48,7 @@ from webserver.plcapp_management import (
     safe_extract,
     update_plugin_configurations,
 )
+from webserver.request_handler import BoundedDiscardRequestHandler
 from webserver.restapi import (
     app_restapi,
     apply_user_schema_migrations,
@@ -59,18 +59,13 @@ from webserver.restapi import (
     restapi_bp,
 )
 from webserver.runtimemanager import RuntimeManager
+from webserver.zip_entry import EntryTooLargeError, read_entry_bounded
 
 logger, _ = get_logger("logger", use_buffer=True)
 
 app = flask.Flask(__name__)
 app.secret_key = str(os.urandom(16))
 
-# HTTP body cap applied before Werkzeug spools the request to disk, so
-# per-route checks never run on bytes that were already stored. Sized for
-# a program zip plus a project snapshot plus multipart framing.
-app.config["MAX_CONTENT_LENGTH"] = (
-    MAX_FILE_SIZE + project_snapshot.MAX_SNAPSHOT_BYTES + (8 * 1024 * 1024)
-)
 login_manager = flask_login.LoginManager()
 login_manager.init_app(app)
 
@@ -224,8 +219,10 @@ def parse_timing_stats(stats_response: Optional[str]) -> Optional[dict]:
 def parse_switch_position(switch_response: Optional[str]) -> Optional[str]:
     """
     Parse the SWITCH response from the runtime.
-    Expected format: ``SWITCH:RUN`` / ``SWITCH:STOP``.
-    Returns ``"run"`` / ``"stop"``, or None when the response is unusable.
+    Expected format: ``SWITCH:RUN`` / ``SWITCH:STOP`` / ``SWITCH:UNKNOWN``.
+    Returns ``"run"`` / ``"stop"`` / ``"unknown"``, or None when the response is
+    unusable. ``SWITCH:UNKNOWN`` means a switch owner has not reported a
+    position since its last init.
     """
     if switch_response is None:
         return None
@@ -234,6 +231,8 @@ def parse_switch_position(switch_response: Optional[str]) -> Optional[str]:
         return "run"
     if value == "SWITCH:STOP":
         return "stop"
+    if value == "SWITCH:UNKNOWN":
+        return "unknown"
     return None
 
 
@@ -308,8 +307,8 @@ def handle_list_serial_ports(data: dict) -> dict:
 def handle_switch(data: dict) -> dict:
     """
     Report the run/stop mode-switch position on its own, for callers that want
-    it without a full status poll. Devices with no switch-aware VPP plugin
-    always answer "run".
+    it without a full status poll. Devices with no switch owner always answer
+    "run"; "unknown" means a switch owner has not reported a position.
     """
     position = parse_switch_position(runtime_manager.switch_plc())
     return {"switchPosition": position if position is not None else "unknown"}
@@ -406,8 +405,15 @@ ETHERDOG_MIN_EDITOR_VERSION = "4.3.2"
 PLC_STOP_TIMEOUT_S = 30.0
 
 
+# Bound on the legacy EtherCAT check's read; real bus configurations are far smaller.
+ETHERCAT_JSON_MAX_BYTES: Final[int] = 16 * 1024 * 1024
+
+
 def _upload_has_legacy_ethercat(zip_file, valid_files) -> bool:
-    """True when the upload's conf/ethercat.json (pre-split format) describes EtherCAT masters."""
+    """True when the upload's conf/ethercat.json (pre-split format) describes EtherCAT masters.
+
+    Raises ``EntryTooLargeError`` when that file is over ``ETHERCAT_JSON_MAX_BYTES``.
+    """
     names = [
         info.filename
         for info in valid_files
@@ -417,7 +423,8 @@ def _upload_has_legacy_ethercat(zip_file, valid_files) -> bool:
         return False
     try:
         with zipfile.ZipFile(zip_file, "r") as zf:
-            text = zf.read(names[0]).decode("utf-8", errors="replace")
+            data = read_entry_bounded(zf, zf.getinfo(names[0]), ETHERCAT_JSON_MAX_BYTES)
+        text = data.decode("utf-8", errors="replace")
     except (zipfile.BadZipFile, KeyError, OSError) as e:
         logger.warning("Could not inspect conf/ethercat.json in the upload: %s", e)
         return False
@@ -445,6 +452,11 @@ def handle_upload_file(data: dict) -> dict:
 
 
 def _handle_upload_file(data: dict) -> dict:
+    """Checks, extracts and starts compiling an uploaded program.
+
+    The upload's ``hmi/`` folder (docs/HMI.md) is checked before anything on the device changes;
+    an upload without ``hmi/`` keeps the installed HMI across the wipe of ``core/generated``.
+    """
     if build_state.status == BuildStatus.COMPILING:
         return {
             "UploadFileFail": "Runtime is compiling another program, please wait",
@@ -465,7 +477,7 @@ def _handle_upload_file(data: dict) -> dict:
     if zip_file.content_length > MAX_FILE_SIZE:
         build_state.status = BuildStatus.FAILED
         return {
-            "UploadFileFail": "File is too large",
+            "UploadFileFail": f"File is too large (limit {MAX_FILE_SIZE // (1024 * 1024)} MB)",
             "CompilationStatus": build_state.status.name,
         }
 
@@ -475,15 +487,36 @@ def _handle_upload_file(data: dict) -> dict:
         if not safe:
             build_state.status = BuildStatus.FAILED
             return {
-                "UploadFileFail": "Uploaded ZIP file failed safety checks",
+                "UploadFileFail": "; ".join(
+                    ["Uploaded ZIP file failed safety checks", *build_state.refusals]
+                ),
                 "CompilationStatus": build_state.status.name,
             }
 
         extract_dir = "core/generated"
 
+        from webserver import hmi_upload
+        from webserver.plcapp_management import extracted_names
+
+        try:
+            hmi_plan = hmi_upload.plan_from_zip(zip_file, extracted_names(valid_files))
+        except hmi_upload.HmiUploadError as e:
+            build_state.status = BuildStatus.FAILED
+            build_state.log(f"[ERROR] HMI: {e}\n")
+            return {
+                "UploadFileFail": f"HMI: {e}",
+                "CompilationStatus": build_state.status.name,
+            }
+
         # Programs built before the EtherCAT configuration split carry one ethercat.json that
         # the runtime no longer reads. Refuse them before anything on the device changes.
-        if _upload_has_legacy_ethercat(zip_file, valid_files):
+        try:
+            legacy_ethercat = _upload_has_legacy_ethercat(zip_file, valid_files)
+        except EntryTooLargeError as e:
+            build_state.status = BuildStatus.FAILED
+            build_state.log(f"[ERROR] {e}\n")
+            return {"UploadFileFail": str(e), "CompilationStatus": build_state.status.name}
+        if legacy_ethercat:
             build_state.status = BuildStatus.FAILED
             return {
                 "UploadFileFail": (
@@ -513,10 +546,12 @@ def _handle_upload_file(data: dict) -> dict:
         # erases the stored one.
         project_snapshot.clear()
 
-        if os.path.exists(extract_dir):
-            shutil.rmtree(extract_dir)
+        with hmi_upload.keep_previous(extract_dir, hmi_plan):
+            if os.path.exists(extract_dir):
+                shutil.rmtree(extract_dir)
 
-        safe_extract(zip_file, extract_dir, valid_files)
+            safe_extract(zip_file, extract_dir, valid_files)
+        hmi_upload.apply(extract_dir, hmi_plan, build_state.log)
 
         # Apply VPP plugin conf from upload (copy if present, delete if not)
         apply_vpp_plugin_conf(extract_dir)
@@ -637,10 +672,14 @@ def run_https():
     # rest api register
     app_restapi.register_blueprint(restapi_bp, url_prefix="/api")
     app_restapi.register_blueprint(discovery_bp)
+    app_restapi.register_blueprint(hmi_bp)
     register_callback_get(restapi_callback_get)
     register_callback_post(restapi_callback_post)
 
     socketio = init_debug_websocket(app_restapi, runtime_manager.runtime_socket)
+    init_hmi_proxy(app_restapi, socketio)
+
+    hardware_id.ensure_stored()
 
     with app_restapi.app_context():
         try:
@@ -698,6 +737,7 @@ def run_https():
             use_reloader=False,
             log_output=False,
             allow_unsafe_werkzeug=True,
+            request_handler=BoundedDiscardRequestHandler,
         )
 
     except FileNotFoundError:
